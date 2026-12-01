@@ -10,6 +10,7 @@ import threading
 import tempfile
 import shutil
 import re
+import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox
 from PIL import Image
@@ -34,20 +35,28 @@ except ImportError:
     cv2 = None
     np = None
 
-# --- AI Whisper の読み込み ---
+# --- AI Whisper の読み込み（DLL不足等のOSErrorも含めて安全にキャッチ） ---
+WHISPER_AVAILABLE = False
+WHISPER_ERROR_DETAIL = ""
 try:
     import whisper
     import torch
     WHISPER_AVAILABLE = True
-except ImportError:
+except Exception as e:
     WHISPER_AVAILABLE = False
+    WHISPER_ERROR_DETAIL = str(e)
 
 # =====================================================
 # バージョン・自動アップデート設定
 # =====================================================
-CURRENT_VERSION = "v1.0.0"
+CURRENT_VERSION = "v1.0.1"
 REPO_OWNER = "areku963"
 REPO_NAME = "StreamClip"
+
+# 追加コンポーネントの公式ダウンロードURL
+VC_REDIST_URL = "https://aka.ms/vs/17/release/vc_redist.x64.exe"
+FFMPEG_DOWNLOAD_URL = "https://ffmpeg.org/download.html"
+
 
 def check_and_update():
     # PyInstallerでexe化されている場合のみ実行
@@ -93,6 +102,7 @@ def check_and_update():
                 os.rename(old_exe, current_exe)
             except Exception:
                 pass
+
 
 # アプリ起動時に自動更新をチェック
 check_and_update()
@@ -331,25 +341,43 @@ class StreamClipApp(CustomTkDnD):
 
         self._preview_request_id = 0
 
+        self.ffmpeg_available = bool(shutil.which("ffmpeg"))
+        self.ffplay_available = bool(shutil.which("ffplay"))
+
         self.build_ui()
-        self.check_dependencies()
         self.apply_saved_settings()
 
         self.bind("<Up>", self.on_up_key)
         self.bind("<Down>", self.on_down_key)
         self.bind("<space>", self.on_space_key)
 
-    def check_dependencies(self):
-        missing = []
-        if cv2 is None or np is None:
-            missing.append("OpenCV / NumPy")
-        if not shutil.which("ffmpeg"):
-            missing.append("FFmpeg")
-        if not DND_AVAILABLE:
-            missing.append("tkinterdnd2")
-        if missing:
-            msg = "以下のツールが見つかりません:\n" + "\n".join(missing)
-            self.after(500, lambda: messagebox.showwarning("警告", msg))
+    def open_vc_redist_download(self):
+        if messagebox.askyesno(
+            "AI文字起こし用コンポーネントの入手",
+            "AI文字起こし機能（Whisper）を利用するには、Microsoft公式の「Visual C++ 再頒布可能パッケージ (x64)」が必要です。\n\n"
+            "「はい」を押すとブラウザが開き、公式インストーラー（vc_redist.x64.exe）のダウンロードが始まります。\n"
+            "インストール完了後、このアプリを再起動するとAIテロップ機能が使えるようになります。\n\n"
+            "ダウンロードページを開きますか？"
+        ):
+            webbrowser.open(VC_REDIST_URL)
+
+    def open_ffmpeg_guide(self):
+        if messagebox.askyesno(
+            "FFmpeg（動画解析・書き出し機能）の入手",
+            "動画のハイライト自動解析や切り抜き書き出しを行うには「FFmpeg」が必要です。\n"
+            "（同梱の『はじめに_お読みください.txt』にも詳しい導入手順を記載しています）\n\n"
+            "「はい」を押すとブラウザでFFmpeg公式ダウンロードページを開きます。\n"
+            "導入後、このアプリを再起動してください。\n\n"
+            "公式ページを開きますか？"
+        ):
+            webbrowser.open(FFMPEG_DOWNLOAD_URL)
+
+    def ensure_ffmpeg_ready(self):
+        self.ffmpeg_available = bool(shutil.which("ffmpeg"))
+        if not self.ffmpeg_available:
+            self.open_ffmpeg_guide()
+            return False
+        return True
 
     def load_settings(self):
         ds = {"use_gpu": False, "ai_model": "base", "export_mode": "正確"}
@@ -440,7 +468,7 @@ class StreamClipApp(CustomTkDnD):
 
     def build_tab_load(self):
         df = ctk.CTkFrame(self.tab_load, height=200, corner_radius=15, fg_color="#2b2b2b")
-        df.pack(fill="x", padx=40, pady=40)
+        df.pack(fill="x", padx=40, pady=(30, 20))
         df.pack_propagate(False)
         ctk.CTkLabel(df, text="📁", font=("Yu Gothic UI", 48)).pack(pady=(40, 10))
         dnd_t = "ここに動画をドラッグ＆ドロップ\nまたはクリックして選択" if DND_AVAILABLE else "ここをクリックして動画を選択"
@@ -451,6 +479,70 @@ class StreamClipApp(CustomTkDnD):
         if DND_AVAILABLE:
             df.drop_target_register(DND_FILES)
             df.dnd_bind('<<Drop>>', self.on_drop_video)
+
+        # --- 追加機能・動作環境ステータス表示パネル ---
+        env_frame = ctk.CTkFrame(self.tab_load, corner_radius=12, fg_color="#252526")
+        env_frame.pack(fill="x", padx=40, pady=(10, 20))
+
+        ctk.CTkLabel(
+            env_frame,
+            text="🛠️ 動作環境・追加機能のセットアップ状況（必要な機能だけ導入できます）",
+            font=("Yu Gothic UI", 14, "bold")
+        ).pack(anchor="w", padx=20, pady=(15, 10))
+
+        # 1. FFmpeg ステータス
+        ff_row = ctk.CTkFrame(env_frame, fg_color="transparent")
+        ff_row.pack(fill="x", padx=20, pady=5)
+        if self.ffmpeg_available:
+            ctk.CTkLabel(
+                ff_row,
+                text="✅ 動画切り抜き・書き出しエンジン (FFmpeg)：利用可能",
+                font=("Yu Gothic UI", 13),
+                text_color="#4ade80"
+            ).pack(side="left")
+        else:
+            ctk.CTkLabel(
+                ff_row,
+                text="⚠️ 動画切り抜き・書き出しエンジン (FFmpeg)：未導入",
+                font=("Yu Gothic UI", 13),
+                text_color="#facc15"
+            ).pack(side="left")
+            ctk.CTkButton(
+                ff_row,
+                text="📥 入手方法を見る",
+                width=140,
+                height=28,
+                fg_color="#b45309",
+                hover_color="#92400e",
+                command=self.open_ffmpeg_guide
+            ).pack(side="right")
+
+        # 2. AI文字起こし (Whisper / Visual C++ 再頒布可能パッケージ) ステータス
+        ai_row = ctk.CTkFrame(env_frame, fg_color="transparent")
+        ai_row.pack(fill="x", padx=20, pady=(5, 15))
+        if WHISPER_AVAILABLE:
+            ctk.CTkLabel(
+                ai_row,
+                text="✅ AI自動テロップ・文字起こしエンジン (Whisper)：利用可能",
+                font=("Yu Gothic UI", 13),
+                text_color="#4ade80"
+            ).pack(side="left")
+        else:
+            ctk.CTkLabel(
+                ai_row,
+                text="⚠️ AI自動テロップ機能：追加部品（Visual C++ 再頒布可能パッケージ）が必要",
+                font=("Yu Gothic UI", 13),
+                text_color="#facc15"
+            ).pack(side="left")
+            ctk.CTkButton(
+                ai_row,
+                text="📥 公式DLを開く",
+                width=140,
+                height=28,
+                fg_color="#0284c7",
+                hover_color="#0369a1",
+                command=self.open_vc_redist_download
+            ).pack(side="right")
 
     def build_tab_detect(self):
         ctk.CTkLabel(self.tab_detect, text="使用する検出エンジン", font=("Yu Gothic UI", 16, "bold")).pack(pady=(20, 10), anchor="w", padx=40)
@@ -519,15 +611,31 @@ class StreamClipApp(CustomTkDnD):
         ctk.CTkOptionMenu(sf, variable=self.ai_model_var, values=mo, command=self.update_settings).grid(row=0, column=1, padx=5)
 
         if not WHISPER_AVAILABLE:
-            ctk.CTkLabel(sf, text="(※Whisper未導入のためAI文字起こしは使用不可)", text_color="red").grid(row=0, column=2, padx=10)
+            warn_banner = ctk.CTkFrame(self.tab_telop, fg_color="#3b2618", corner_radius=8)
+            warn_banner.pack(fill="x", padx=40, pady=(8, 4))
+            ctk.CTkLabel(
+                warn_banner,
+                text="⚠️ AI文字起こしを使うには「Microsoft Visual C++ 再頒布可能パッケージ」の追加が必要です。",
+                font=("Yu Gothic UI", 12, "bold"),
+                text_color="#fdba74"
+            ).pack(side="left", padx=12, pady=8)
+            ctk.CTkButton(
+                warn_banner,
+                text="📥 公式インストーラーをダウンロード",
+                width=220,
+                height=30,
+                fg_color="#0284c7",
+                hover_color="#0369a1",
+                command=self.open_vc_redist_download
+            ).pack(side="right", padx=12, pady=6)
 
         sortf = ctk.CTkFrame(self.tab_telop, fg_color="#333333", corner_radius=8)
-        sortf.pack(fill="x", padx=40, pady=10)
+        sortf.pack(fill="x", padx=40, pady=8)
         ctk.CTkLabel(sortf, text="並べ替え:").pack(side="left", padx=10, pady=5)
         ctk.CTkRadioButton(sortf, text="時間順", variable=self.sort_var, value="時間順", command=self.render_clip_lists).pack(side="left", padx=10)
         ctk.CTkRadioButton(sortf, text="🔥 盛り上がり順", variable=self.sort_var, value="盛り上がり順", command=self.render_clip_lists).pack(side="left", padx=10)
 
-        self.clips_list_frame_tab3 = ctk.CTkScrollableFrame(self.tab_telop, height=140, label_text="文字起こしするクリップ")
+        self.clips_list_frame_tab3 = ctk.CTkScrollableFrame(self.tab_telop, height=130, label_text="文字起こしするクリップ")
         self.clips_list_frame_tab3.pack(fill="x", padx=40, pady=5)
 
         bf = ctk.CTkFrame(self.tab_telop, fg_color="transparent")
@@ -689,7 +797,7 @@ class StreamClipApp(CustomTkDnD):
         if not self.sorted_clips or not self.video_path:
             return
         if not shutil.which("ffplay"):
-            messagebox.showwarning("エラー", "動画再生用の 'ffplay' が見つかりません。FFmpegが正しくインストールされているか確認してください。")
+            self.open_ffmpeg_guide()
             return
 
         clip = self.sorted_clips[self.current_focused_idx]
@@ -720,6 +828,9 @@ class StreamClipApp(CustomTkDnD):
 
     def start_analysis(self):
         if not self.video_path:
+            messagebox.showwarning("警告", "まずは「1. 動画読込・設定」タブで動画を選択してください。")
+            return
+        if not self.ensure_ffmpeg_ready():
             return
         if not self.use_black_var.get() and not self.use_loading_var.get():
             return
@@ -838,6 +949,11 @@ class StreamClipApp(CustomTkDnD):
         self.update_list_focus()
 
     def start_transcription(self):
+        if not WHISPER_AVAILABLE:
+            self.open_vc_redist_download()
+            return
+        if not self.ensure_ffmpeg_ready():
+            return
         targets = [c for c in self.sorted_clips if c.get("telop_var") and c["telop_var"].get()]
         if not targets:
             return
@@ -952,6 +1068,8 @@ class StreamClipApp(CustomTkDnD):
         return srt_out
 
     def start_export(self):
+        if not self.ensure_ffmpeg_ready():
+            return
         targets = [c for c in self.sorted_clips if c.get("export_var") and c["export_var"].get()]
         if not targets:
             return
