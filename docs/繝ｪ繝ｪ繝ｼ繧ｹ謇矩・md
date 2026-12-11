@@ -1,0 +1,116 @@
+# ビルドとリリースの手順（v2.0.1）
+
+## 0. フォルダ構成（重要: `streamclip` は必ず小文字）
+
+```
+StreamClip\                  ← プロジェクトフォルダ（名前は自由）
+├─ main.py
+├─ build_exe.py / build_exe.ps1     ← exe を作る
+├─ release.py  / release.ps1        ← GitHub リリース補助
+├─ StreamClip.spec / StreamClip_cpu.spec
+├─ requirements.txt / requirements-cuda.txt / requirements-build.txt
+├─ loading_template.png             ← 任意（ゲームのロード画面。exe の横にも置ける）
+├─ docs\
+└─ streamclip\                      ← 必ず小文字
+   ├─ __init__.py  config.py  models.py  util.py  env_check.py
+   ├─ analysis.py  transcribe.py  export.py  project.py  vad.py
+   └─ selfcheck.py  ui.py
+```
+
+フォルダやファイルの名前が大文字になっていると `ModuleNotFoundError: No module named 'streamclip'` になります。
+`main.py` は起動時にこれを検査し、原因と直し方を表示します（フォルダ名だけが違う場合は警告を出して自動で読み込みます）。
+`build_exe.py` も同じ検査を最初に行い、直さないとビルドしません。
+
+## 1. 準備（初回のみ）
+PowerShell で、プロジェクトフォルダに移動して実行します。
+
+```
+pip install -r requirements-build.txt     # アプリ本体のライブラリ + PyInstaller
+pip install -r requirements-cuda.txt      # GPU で字幕生成を使う場合のみ（CUDA ライブラリ zip の作成に必要）
+```
+
+## 2. exe をビルドする（1コマンド）
+
+```
+python build_exe.py
+```
+（`.\build_exe.ps1` でも同じです。実行がブロックされる場合は `powershell -ExecutionPolicy Bypass -File .\build_exe.ps1`）
+
+流れ: ①事前確認（フォルダ名・ファイル・ライブラリ）→ ②設定準備 → ③PyInstaller（数分）→ ④自己診断。
+終わると、できた exe の**場所・サイズ・SHA-256** が表示されます。
+
+| 出力 | 内容 |
+|---|---|
+| `dist\StreamClip.exe` | 単体 exe（onefile）。CUDA ライブラリは含まない |
+| `dist\StreamClip_cuda_libs.zip` | GPU 字幕生成用の CUDA ライブラリ（`nvidia\…`）。`requirements-cuda.txt` を入れた環境でのみ作成 |
+| `dist\streamclip_selfcheck.txt` | 自己診断の結果 |
+
+### オプション
+| オプション | 意味 |
+|---|---|
+| `--variant cpu` | `dist\StreamClip_cpu.exe`（CUDA 関連なし。CPU 専用として配る場合） |
+| `--bundle-ffmpeg C:\tools\ffmpeg\bin` | `ffmpeg.exe` / `ffprobe.exe` / `ffplay.exe` を exe に同梱 |
+| `--bundle-template` | `loading_template.png` を exe に同梱（exe の横に同名ファイルがあればそちらを優先） |
+| `--bundle-cuda` | CUDA ライブラリも exe に同梱（**非推奨**: 1GB 超・起動が遅い・GitHub の 2GB 制限に近づく） |
+| `--console` | コンソール付きで作る（起動しない時の原因調査用） |
+| `--no-clean` | キャッシュを使って再ビルドを速くする |
+
+### GPU と CPU の考え方
+exe 本体はどちらも同じ作りで、GPU を使うかは実行時に自動判定します（使えなければ CPU）。
+GPU で字幕生成するには CUDA ライブラリ（cuBLAS / cuDNN）が必要なので、**`StreamClip_cuda_libs.zip` を展開してできる `nvidia` フォルダを exe の横に置きます**。
+exe に同梱しない理由: 同梱すると exe が 1GB を超え、起動のたびに展開が走って遅くなり、GitHub のリリース（1ファイル 2GB まで）にも載せにくくなるためです。
+動画のハードウェアデコード（映像解析）と NVENC は、FFmpeg と GPU ドライバだけで動き、この zip は不要です。
+
+## 3. 動作確認
+
+```
+.\dist\StreamClip.exe --selfcheck
+type .\dist\streamclip_selfcheck.txt
+```
+全モジュール・Silero VAD・ctranslate2 が読み込めることを確認します（`[NG]` が無ければ OK。ffmpeg 未導入やテンプレート未配置は `[警告]`）。
+ビルドした PC とは別の PC、または別のフォルダにコピーして起動確認するのが確実です。
+
+onefile の注意:
+- 初回や起動のたびに、exe が一時フォルダへ展開されるため、起動に数秒〜数十秒かかります。
+- 設定ファイル `streamclip_settings.json` は **exe と同じフォルダ**に保存されます（書き込めない場所では `%APPDATA%\StreamClip`）。
+
+## 4. GitHub リリース
+
+### 前提（初回のみ）
+- Git が入っていて、このフォルダが GitHub のリポジトリ（`origin`）になっている
+- GitHub CLI を入れてログイン: `winget install GitHub.cli` → `gh auth login`（無くても手動で可能・下記）
+
+### 手順
+1. `streamclip\config.py` の `CURRENT_VERSION` を新しい版に更新（例 `"v2.0.2"`）。**tag と同じ値になり、アプリの更新確認もこれと比較します。**
+2. コミットして push: `git add -A` → `git commit -m "..."` → `git push`
+3. ビルド: `python build_exe.py`
+4. 準備と検査（何も変更しない）: `python release.py --dry-run`
+   - バージョン形式・exe の有無・未コミットの変更・同じ tag の有無・ソースが exe より新しくないか、を確認します。
+   - `release\<tag>\` に、アップロード用の exe・SHA-256・（あれば）CUDA ライブラリ zip・`notes.md`（雛形）を作ります。
+5. `release\<tag>\notes.md` の「変更点」を書き換える（未記入だと本番は実行されません）
+6. 本番: `python release.py`（確認のあと `git tag` → `git push origin <tag>` → `gh release create`）
+   - 下書きにしたい場合は `--draft`、プレリリースは `--prerelease`、CPU 版は `--variant cpu`
+
+### `gh` を使わず手動でやる場合
+1. `git tag -a v2.0.1 -m "StreamClip v2.0.1"` → `git push origin v2.0.1`
+2. GitHub の Releases › **Draft a new release** › tag に `v2.0.1` を選ぶ
+3. `release\v2.0.1\` の `StreamClip-v2.0.1-win64.exe`・`.sha256`・（あれば）CUDA zip をドラッグして添付し、`notes.md` の内容を貼って **Publish**
+
+### リリース後の確認
+- 別の PC でダウンロードして起動、`--selfcheck`、SHA-256 の照合（`Get-FileHash .\StreamClip-v2.0.1-win64.exe`）
+- アプリの更新確認は、GitHub の最新リリースの tag が `CURRENT_VERSION` より新しいと通知します（ダウンロードページを開くだけで、自動置換はしません）。
+
+## 5. トラブルシュート
+| 症状 | 対処 |
+|---|---|
+| `No module named 'streamclip'` | フォルダ名が `streamclip`（小文字）か確認。`main.py` / `build_exe.py` の案内に従う |
+| exe がすぐ閉じる・何も出ない | `python build_exe.py --console` で作り直し、PowerShell から起動して出力を見る。`--selfcheck` も実行 |
+| SmartScreen の警告 | 署名がない exe のため出ます。「詳細情報」→「実行」。配布時は SHA-256 を併記 |
+| スマート アプリ コントロールでブロック（WinError 4551） | 署名のない exe は止まることがあります。コード署名が根本的な解決策です |
+| ウイルス対策ソフトが誤検知する | UPX 圧縮は使っていません。ソフトの除外設定に追加、またはコード署名を検討 |
+| `ffmpeg が見つかりません` | `winget install Gyan.FFmpeg`、または `ffmpeg.exe` 等を exe の横に置く（`--bundle-ffmpeg` で同梱も可。FFmpeg のライセンスに注意） |
+| GPU 字幕生成にならない（CPU になる） | `StreamClip_cuda_libs.zip` を展開した `nvidia` フォルダを exe の横に置く。`--selfcheck` の「CUDA ライブラリ」行で確認 |
+
+## 6. 検証状況（正直な記録）
+- **確認済み（Linux 上）**: onefile のビルド（GPU 版・CPU 版の spec）、生成された単体バイナリでの `--selfcheck`（全モジュール・Silero VAD のモデル・ctranslate2・外部ファイルの探索・exe の横を設定保存先にすること）、ffmpeg・テンプレートの同梱、`main.py` の起動検査（フォルダ名の大文字・ファイル欠落・二重フォルダ・別カレントフォルダ）、`release.py` の検査と tag/push/`gh` の呼び出し順（偽の `gh` と手元のリポジトリで確認）。
+- **未確認（Windows が必要）**: Windows での実ビルド、`.exe` の起動、GUI 画面、PowerShell スクリプト、CUDA ライブラリ zip の作成と GPU 動作、`gh` の実際の動作、バージョン情報の埋め込み。ビルドで問題が出たら、出力のログをそのまま教えてください。

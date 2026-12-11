@@ -1,0 +1,13 @@
+# ビルド成果物・リリース用の一時ファイル
+build/
+dist/
+release/
+__pycache__/
+*.pyc
+# 利用者ごとの設定・診断結果
+streamclip_settings.json
+streamclip_selfcheck.txt
+# 配信素材・一時ファイル
+*.mp4
+*.mkv
+*.wav

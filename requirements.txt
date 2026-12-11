@@ -1,0 +1,7 @@
+customtkinter>=5.2.2
+tkinterdnd2>=0.4.2
+Pillow>=10.0
+opencv-python>=4.9
+numpy>=1.26
+requests>=2.31
+faster-whisper>=1.1.0   # large-v3-turbo に必要
