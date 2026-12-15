@@ -17,16 +17,16 @@ import tkinter as tk
 from tkinter import filedialog, messagebox
 from PIL import Image, ImageTk
 
-from . import analysis, export, project, vad
+from . import analysis, export, gpu, project, vad
 from .config import (APP_TITLE, CURRENT_VERSION, GITHUB_REPO, LAYOUTS, LOADING_CONTEXT_SEC,
+                     SUB_MODES, XML_PATHURL_STYLES, XML_PROFILES, key_to_label, label_to_key,
                      PREVIEW_AUDIO_LATENCY, PREVIEW_CONTEXT_SEC, PREVIEW_H, PREVIEW_W,
                      SPEED_MODES, STALE_TEMP_MAX_AGE_SEC, SUBS_DEBOUNCE_MS, TEMPLATE_MATCH_THRESHOLD,
-                     VAD_SKIP_MIN_SPEECH_SEC,
                      VIDEO_EXTS, WHISPER_MODELS, layout_key, load_settings, resource_path,
                      save_settings, speed_interval, whisper_name)
 from .env_check import diagnose_ai, diagnose_basic
-from .models import parse_subs, subs_to_text
-from .transcribe import Transcriber, parse_dictionary, to_subs
+from .models import EXPORT_MODES, parse_subs, subs_to_text
+from .transcribe import load_transcribers, parse_dictionary, run_clips
 from .util import (NO_WINDOW, ProcRegistry, cleanup_stale_temp, find_tool, format_duration_hms,
                    format_timestamp, open_folder, probe_video, remove_quietly, stop_process)
 
@@ -95,6 +95,13 @@ class StreamClipApp(_Base):
         self._subs_dirty = set()        # 編集済みでまだモデルに反映していないクリップ番号
         self._subs_timers = {}          # クリップ番号 -> after() のID（デバウンス）
         self._load_idx = -1             # ロード画面候補の巡回位置
+        self._exp_refs = {}             # 書き出し画面の行ウィジェット（クリップ番号 -> 部品）
+        self._export_dirty = True       # クリップ一覧が変わった（書き出し画面の一覧を作り直す必要がある）
+        self.gpus = []                  # 検出した NVIDIA GPU（gpu.GpuInfo）
+        self._gpu_vars = {}             # GPU 番号 -> チェックボックスの変数
+        self._gpu_manual = False        # 利用者が手動で選んだか（False=自動）
+        self._gpu_saved = []            # 保存されていた手動選択
+        self._gpu_checked = False       # GPU の検出が終わったか
 
         self.env = diagnose_basic()
         self.saved = load_settings()
@@ -110,6 +117,7 @@ class StreamClipApp(_Base):
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(33, self._pump)
+        threading.Thread(target=self._detect_gpus_bg, daemon=True).start()
         threading.Thread(target=self._check_update, daemon=True).start()
         threading.Thread(target=cleanup_stale_temp, args=(STALE_TEMP_MAX_AGE_SEC,), daemon=True).start()
 
@@ -150,6 +158,12 @@ class StreamClipApp(_Base):
             "template_path": self.template_override,
             "use_vad": self.v_vad.get(), "vad_skip_silence": self.v_vad_skip.get(),
             "xml_subtitle_markers": self.v_xml_sub.get(),
+            "confirm_before_export": self.v_confirm.get(), "xml_include_audio": self.v_xml_audio.get(),
+            "xml_save_srt": self.v_xml_srt.get(),
+            "gpu_manual": self._gpu_manual,
+            "gpu_indices": sorted(i for i, v in self._gpu_vars.items() if v.get()) if self._gpu_vars else self._gpu_saved,
+            "xml_profile": label_to_key(XML_PROFILES, self.v_xml_profile.get(), "premiere"),
+            "xml_pathurl_style": label_to_key(XML_PATHURL_STYLES, self.v_xml_pathurl.get(), "premiere"),
         }
 
     def _apply_settings(self):
@@ -157,7 +171,9 @@ class StreamClipApp(_Base):
         pairs = [("use_audio", self.v_audio), ("use_video", self.v_video), ("use_gpu", self.v_gpu),
                  ("burn_subtitles", self.v_burn), ("open_folder_after_export", self.v_open),
                  ("precise_cut", self.v_precise), ("use_vad", self.v_vad),
-                 ("vad_skip_silence", self.v_vad_skip), ("xml_subtitle_markers", self.v_xml_sub)]
+                 ("vad_skip_silence", self.v_vad_skip), ("xml_subtitle_markers", self.v_xml_sub),
+                 ("confirm_before_export", self.v_confirm), ("xml_include_audio", self.v_xml_audio),
+                 ("xml_save_srt", self.v_xml_srt)]
         for key, var in pairs:
             if key in s:
                 var.set(bool(s[key]))
@@ -165,6 +181,13 @@ class StreamClipApp(_Base):
             self.v_speed.set(s["speed_mode"])
         if s.get("whisper_model") in [t for t, _ in WHISPER_MODELS]:
             self.v_model.set(s["whisper_model"])
+        self._gpu_manual = bool(s.get("gpu_manual", False))
+        saved_gpus = s.get("gpu_indices", [])
+        self._gpu_saved = [i for i in saved_gpus if isinstance(i, int)] if isinstance(saved_gpus, list) else []
+        if s.get("xml_profile") in [k for k, _ in XML_PROFILES]:
+            self.v_xml_profile.set(key_to_label(XML_PROFILES, s["xml_profile"]))
+        if s.get("xml_pathurl_style") in [k for k, _ in XML_PATHURL_STYLES]:
+            self.v_xml_pathurl.set(key_to_label(XML_PATHURL_STYLES, s["xml_pathurl_style"]))
         if s.get("export_layout") in [t for _, t in LAYOUTS]:
             self.v_layout.set(s["export_layout"])
         if "threshold" in s:
@@ -246,6 +269,8 @@ class StreamClipApp(_Base):
                 self.step_btns[k].configure(fg_color="#2b3038", text_color="#b0b8c4")
         if n == 3:
             self._rebuild_telop()
+        if n == 4:
+            self._ensure_export_list()
 
     # ---------- Step 1 ----------
     def _build_step1(self, p):
@@ -424,11 +449,16 @@ class StreamClipApp(_Base):
                                          hover_color="#d32f2f", state="disabled", command=self.request_cancel)
         self.btn_cancel3.grid(row=0, column=3, padx=(0, 10), pady=(8, 4))
         self.v_gpu = ctk.BooleanVar(value=True)
-        self.chk_gpu = ctk.CTkCheckBox(card, text=self._gpu_text(), variable=self.v_gpu)
+        self.chk_gpu = ctk.CTkCheckBox(card, text=self._gpu_text(), variable=self.v_gpu,
+                                       command=self._update_gpu_hint)
         self.chk_gpu.grid(row=1, column=0, columnspan=4, padx=12, pady=(2, 2), sticky="w")
+        self.gpu_frame = ctk.CTkFrame(card, fg_color="transparent")
+        self.gpu_frame.grid(row=2, column=0, columnspan=4, padx=24, pady=(0, 2), sticky="ew")
+        ctk.CTkLabel(self.gpu_frame, text="GPU を確認中...", font=ctk.CTkFont(size=10),
+                     text_color="#8892a0").pack(anchor="w")
         self.v_vad_skip = ctk.BooleanVar(value=False)
         ctk.CTkCheckBox(card, text="発話のないクリップは字幕生成をスキップ（VAD・無音での誤認識を防ぐ）",
-                        variable=self.v_vad_skip).grid(row=2, column=0, columnspan=4, padx=12, pady=(0, 8), sticky="w")
+                        variable=self.v_vad_skip).grid(row=3, column=0, columnspan=4, padx=12, pady=(0, 8), sticky="w")
 
         self.telop_scroll = ctk.CTkScrollableFrame(p, fg_color="#262b33")
         self.telop_scroll.grid(row=1, column=0, padx=14, pady=4, sticky="nsew")
@@ -462,27 +492,84 @@ class StreamClipApp(_Base):
     # ---------- Step 4 ----------
     def _build_step4(self, p):
         p.grid_columnconfigure(0, weight=1)
-        card = ctk.CTkFrame(p, fg_color="#262b33", corner_radius=10)
-        card.grid(row=0, column=0, padx=16, pady=(16, 10), sticky="ew")
-        card.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(card, text="🎬 切り抜き動画の書き出し設定", font=ctk.CTkFont(size=14, weight="bold")).grid(
-            row=0, column=0, padx=14, pady=(12, 6), sticky="w")
-        ctk.CTkLabel(card, text="動画レイアウト（縦型ショート 9:16 を含む）:", font=ctk.CTkFont(size=12, weight="bold")).grid(
-            row=1, column=0, padx=14, pady=(2, 2), sticky="w")
+        p.grid_rowconfigure(0, weight=1)
+        self.v_burn = ctk.BooleanVar(value=True)  # 字幕モード未指定のクリップで、字幕があれば焼き込むか
         self.v_layout = ctk.StringVar(value=LAYOUTS[0][1])
-        ctk.CTkOptionMenu(card, variable=self.v_layout, values=[t for _, t in LAYOUTS]).grid(
-            row=2, column=0, padx=14, pady=(2, 8), sticky="ew")
-        self.v_burn = ctk.BooleanVar(value=True)
-        ctk.CTkCheckBox(card, text="作成した字幕を動画に焼き込む（字幕付きMP4・再エンコード）",
-                        variable=self.v_burn).grid(row=3, column=0, padx=14, pady=4, sticky="w")
         self.v_precise = ctk.BooleanVar(value=False)
-        ctk.CTkCheckBox(card, text="正確なカット（横長でも再エンコード。オフ時は高速コピーで開始位置が直前のキーフレームにずれる）",
-                        variable=self.v_precise).grid(row=4, column=0, padx=14, pady=4, sticky="w")
         self.v_open = ctk.BooleanVar(value=True)
-        ctk.CTkCheckBox(card, text="書き出し完了後に保存先フォルダを開く", variable=self.v_open).grid(
-            row=5, column=0, padx=14, pady=4, sticky="w")
-        row = ctk.CTkFrame(card, fg_color="transparent")
-        row.grid(row=6, column=0, padx=14, pady=(10, 14), sticky="ew")
+        self.v_confirm = ctk.BooleanVar(value=True)
+        self.v_exp_only_sel = ctk.BooleanVar(value=False)
+        self.v_bulk_mode = ctk.StringVar(value=SUB_MODES[0][1])
+        self.v_xml_sub = ctk.BooleanVar(value=False)
+        self.v_xml_audio = ctk.BooleanVar(value=True)
+        self.v_xml_srt = ctk.BooleanVar(value=True)
+        self.v_xml_profile = ctk.StringVar(value=XML_PROFILES[0][1])
+        self.v_xml_pathurl = ctk.StringVar(value=XML_PATHURL_STYLES[0][1])
+
+        self.TAB_CLIPS, self.TAB_MP4, self.TAB_PR = "① 対象クリップ", "② MP4書き出し", "③ Premiere連携"
+        tabs = ctk.CTkTabview(p, fg_color="#262b33")
+        tabs.grid(row=0, column=0, padx=10, pady=10, sticky="nsew")
+        self.exp_tabs = tabs
+        t1, t2, t3 = tabs.add(self.TAB_CLIPS), tabs.add(self.TAB_MP4), tabs.add(self.TAB_PR)
+
+        # ---------- ① 対象クリップ ----------
+        t1.grid_columnconfigure(0, weight=1)
+        t1.grid_rowconfigure(3, weight=1)
+        self.lbl_exp_count = ctk.CTkLabel(t1, text="区間がありません", anchor="w",
+                                          font=ctk.CTkFont(size=13, weight="bold"), text_color="#ffd54f")
+        self.lbl_exp_count.grid(row=0, column=0, padx=6, pady=(2, 4), sticky="w")
+
+        tools = ctk.CTkFrame(t1, fg_color="transparent")
+        tools.grid(row=1, column=0, padx=2, pady=(0, 4), sticky="ew")
+        ctk.CTkButton(tools, text="全選択", width=56, height=26, command=lambda: self._set_all(True)).pack(side="left", padx=(0, 3))
+        ctk.CTkButton(tools, text="全解除", width=56, height=26, fg_color="#444444",
+                      command=lambda: self._set_all(False)).pack(side="left", padx=(0, 3))
+        ctk.CTkButton(tools, text="ハイライト中のみ選択", width=130, height=26, fg_color="#3a3f47",
+                      command=self._select_only_focused).pack(side="left", padx=(0, 8))
+        ctk.CTkCheckBox(tools, text="選択中のみ表示", variable=self.v_exp_only_sel, width=100, checkbox_width=18,
+                        checkbox_height=18, font=ctk.CTkFont(size=11),
+                        command=self._build_export_list).pack(side="left")
+
+        bulk = ctk.CTkFrame(t1, fg_color="transparent")
+        bulk.grid(row=2, column=0, padx=2, pady=(0, 4), sticky="ew")
+        ctk.CTkLabel(bulk, text="選択中クリップの字幕:", font=ctk.CTkFont(size=11, weight="bold")).pack(side="left", padx=(4, 4))
+        ctk.CTkOptionMenu(bulk, variable=self.v_bulk_mode, values=[t for _, t in SUB_MODES], width=112, height=26,
+                          font=ctk.CTkFont(size=11)).pack(side="left", padx=(0, 4))
+        ctk.CTkButton(bulk, text="一括適用", width=64, height=26, command=self._apply_bulk_mode).pack(side="left", padx=(0, 8))
+        ctk.CTkCheckBox(bulk, text="未指定は字幕あれば焼き込む", variable=self.v_burn, width=150, checkbox_width=18,
+                        checkbox_height=18, font=ctk.CTkFont(size=11),
+                        command=self._refresh_export_rows).pack(side="left")
+
+        self.exp_scroll = ctk.CTkScrollableFrame(t1, fg_color="#1f2329")
+        self.exp_scroll.grid(row=3, column=0, padx=2, pady=2, sticky="nsew")
+        self.exp_scroll.grid_columnconfigure(0, weight=1)
+
+        hint = ctk.CTkFrame(t1, fg_color="transparent")
+        hint.grid(row=4, column=0, padx=2, pady=(2, 0), sticky="ew")
+        hint.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(hint, text="行クリックでタイムラインにハイライト / 波形は Ctrl+クリックで選択切替。\n"
+                                "字幕未生成のクリップは「字幕なし」で出力されます。", anchor="w", justify="left",
+                     font=ctk.CTkFont(size=10), text_color="#8892a0").grid(row=0, column=0, sticky="w")
+        ctk.CTkButton(hint, text="字幕生成へ →", width=96, height=26, fg_color="#3a3f47",
+                      command=lambda: self._switch_step(3)).grid(row=0, column=1, padx=(6, 0))
+
+        # ---------- ② MP4書き出し ----------
+        t2.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(t2, text="動画レイアウト（縦型ショート 9:16 を含む）:", font=ctk.CTkFont(size=12, weight="bold")).grid(
+            row=0, column=0, padx=8, pady=(6, 2), sticky="w")
+        ctk.CTkOptionMenu(t2, variable=self.v_layout, values=[t for _, t in LAYOUTS],
+                          command=lambda _v: self._update_export_summary()).grid(row=1, column=0, padx=8, pady=(0, 8), sticky="ew")
+        ctk.CTkCheckBox(t2, text="正確なカット（横長でも再エンコード。オフ時は高速コピーで開始位置が直前のキーフレームにずれる）",
+                        variable=self.v_precise).grid(row=2, column=0, padx=8, pady=3, sticky="w")
+        ctk.CTkCheckBox(t2, text="書き出す前に、内容（クリップ・字幕あり/なし・本数）を確認する",
+                        variable=self.v_confirm).grid(row=3, column=0, padx=8, pady=3, sticky="w")
+        ctk.CTkCheckBox(t2, text="書き出し完了後に保存先フォルダを開く", variable=self.v_open).grid(
+            row=4, column=0, padx=8, pady=3, sticky="w")
+        self.lbl_exp_plan = ctk.CTkLabel(t2, text="", anchor="w", justify="left", font=ctk.CTkFont(size=12, weight="bold"),
+                                         text_color="#ffd54f", wraplength=520)
+        self.lbl_exp_plan.grid(row=5, column=0, padx=8, pady=(10, 4), sticky="w")
+        row = ctk.CTkFrame(t2, fg_color="transparent")
+        row.grid(row=6, column=0, padx=8, pady=(4, 8), sticky="ew")
         row.grid_columnconfigure(0, weight=4)
         row.grid_columnconfigure(1, weight=1)
         self.btn_export = ctk.CTkButton(row, text="▶ 選択したクリップをMP4書き出し", height=42,
@@ -492,26 +579,46 @@ class StreamClipApp(_Base):
                                          state="disabled", font=ctk.CTkFont(size=14, weight="bold"),
                                          command=self.request_cancel)
         self.btn_cancel4.grid(row=0, column=1, sticky="ew")
+        ctk.CTkLabel(t2, text="ファイル名: 元動画名_clip_番号[_short9x16][_sub].mp4（_sub は字幕を焼き込んだ版）\n"
+                              "1本が失敗しても残りは続行し、失敗したクリップと原因を表示します。\n"
+                              "コマンド・終了コード・FFmpegのエラー出力は、保存先の streamclip_export_log_*.txt に残ります。",
+                     anchor="w", justify="left", font=ctk.CTkFont(size=10), text_color="#8892a0",
+                     wraplength=540).grid(row=7, column=0, padx=8, pady=(4, 0), sticky="w")
 
-        nle = ctk.CTkFrame(p, fg_color="#262b33", corner_radius=10)
-        nle.grid(row=1, column=0, padx=16, pady=(0, 16), sticky="ew")
-        nle.grid_columnconfigure((0, 1), weight=1)
-        ctk.CTkLabel(nle, text="🎞️ Premiere Pro 連携出力（選択中クリップのみ）",
-                     font=ctk.CTkFont(size=14, weight="bold")).grid(row=0, column=0, columnspan=2, padx=14,
-                                                                  pady=(12, 8), sticky="w")
-        self.v_xml_sub = ctk.BooleanVar(value=False)
-        ctk.CTkCheckBox(nle, text="字幕ごとのマーカーもXMLに入れる", variable=self.v_xml_sub).grid(
-            row=1, column=0, columnspan=2, padx=14, pady=(0, 6), sticky="w")
-        self.btn_xml = ctk.CTkButton(nle, text="🎬 シーケンスXML（Premiereで読み込み）", height=36,
-                                     command=self.export_xml)
-        self.btn_xml.grid(row=2, column=0, columnspan=2, padx=14, pady=(0, 8), sticky="ew")
-        self.btn_srt = ctk.CTkButton(nle, text="📄 字幕ファイル（.srt）", height=36, command=self.export_srt)
-        self.btn_srt.grid(row=3, column=0, padx=(14, 6), pady=(0, 14), sticky="ew")
-        self.btn_csv = ctk.CTkButton(nle, text="📍 マーカーCSV（参考用）", height=36, fg_color="#3a3f47",
+        # ---------- ③ Premiere連携 ----------
+        t3.grid_columnconfigure(0, weight=1)
+        t3.grid_rowconfigure(0, weight=1)
+        guide = ctk.CTkTextbox(t3, height=190, font=ctk.CTkFont(size=11), wrap="word")
+        guide.insert("1.0", export.PREMIERE_GUIDE)
+        guide.configure(state="disabled")
+        guide.grid(row=0, column=0, padx=4, pady=(2, 6), sticky="nsew")
+
+        opts = ctk.CTkFrame(t3, fg_color="transparent")
+        opts.grid(row=1, column=0, padx=4, pady=(0, 4), sticky="ew")
+        opts.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(opts, text="XMLの書式:", font=ctk.CTkFont(size=11, weight="bold")).grid(row=0, column=0, padx=(2, 6), sticky="w")
+        ctk.CTkOptionMenu(opts, variable=self.v_xml_profile, values=[t for _, t in XML_PROFILES], height=26,
+                          font=ctk.CTkFont(size=11)).grid(row=0, column=1, pady=1, sticky="ew")
+        ctk.CTkLabel(opts, text="メディアの場所:", font=ctk.CTkFont(size=11, weight="bold")).grid(row=1, column=0, padx=(2, 6), sticky="w")
+        ctk.CTkOptionMenu(opts, variable=self.v_xml_pathurl, values=[t for _, t in XML_PATHURL_STYLES], height=26,
+                          font=ctk.CTkFont(size=11)).grid(row=1, column=1, pady=1, sticky="ew")
+        chk = ctk.CTkFrame(t3, fg_color="transparent")
+        chk.grid(row=2, column=0, padx=4, pady=(0, 4), sticky="ew")
+        ctk.CTkCheckBox(chk, text="音声を含める", variable=self.v_xml_audio, width=100, font=ctk.CTkFont(size=11)).pack(side="left", padx=(2, 8))
+        ctk.CTkCheckBox(chk, text="字幕ごとのマーカー", variable=self.v_xml_sub, width=120, font=ctk.CTkFont(size=11)).pack(side="left", padx=(0, 8))
+        ctk.CTkCheckBox(chk, text="字幕(.srt)も保存", variable=self.v_xml_srt, width=110, font=ctk.CTkFont(size=11)).pack(side="left")
+        self.btn_xml = ctk.CTkButton(t3, text="🎬 シーケンスXMLを書き出し（選択クリップ）", height=36, command=self.export_xml)
+        self.btn_xml.grid(row=3, column=0, padx=4, pady=(0, 4), sticky="ew")
+        sub = ctk.CTkFrame(t3, fg_color="transparent")
+        sub.grid(row=4, column=0, padx=4, pady=(0, 2), sticky="ew")
+        sub.grid_columnconfigure((0, 1), weight=1)
+        self.btn_srt = ctk.CTkButton(sub, text="📄 字幕ファイル（クリップ別 .srt）", height=30, fg_color="#3a3f47",
+                                     command=self.export_srt)
+        self.btn_srt.grid(row=0, column=0, padx=(0, 3), sticky="ew")
+        self.btn_csv = ctk.CTkButton(sub, text="📍 マーカーCSV（参考用）", height=30, fg_color="#3a3f47",
                                      command=self.export_csv)
-        self.btn_csv.grid(row=3, column=1, padx=(6, 14), pady=(0, 14), sticky="ew")
+        self.btn_csv.grid(row=0, column=1, padx=(3, 0), sticky="ew")
 
-    # ---------- 右ペイン ----------
     def _build_right(self, parent):
         r = ctk.CTkFrame(parent, fg_color="#1f2329", corner_radius=10)
         r.grid(row=0, column=1, padx=(8, 0), sticky="nsew")
@@ -897,10 +1004,11 @@ class StreamClipApp(_Base):
         self._rebuild_clip_list()
         self._switch_step(2)
         args = (self.video, tpl, self.v_audio.get(), self.v_video.get(), speed_interval(self.v_speed.get()),
-                int(round(self.sl_main.get())), self.v_vad.get())
+                int(round(self.sl_main.get())), self.v_vad.get(), self.gpu_decode_plan())
         threading.Thread(target=self._detect_worker, args=args, daemon=True).start()
 
-    def _detect_worker(self, video, tpl, use_audio, use_video, interval, pct, use_vad=False):
+    def _detect_worker(self, video, tpl, use_audio, use_video, interval, pct, use_vad=False,
+                       gpu_plan=("auto", None, True)):
         t_all = time.perf_counter()
         cancel = self.cancel_event
         try:
@@ -929,7 +1037,7 @@ class StreamClipApp(_Base):
             with ThreadPoolExecutor(max_workers=3) as ex:
                 fa = ex.submit(self._timed_audio, wav, cancel) if (wav and use_audio) else None
                 fs = ex.submit(self._timed_vad, wav, video.duration, cancel) if (wav and use_vad) else None
-                fv = ex.submit(analysis.scan_video, video, tpl, interval, cancel, self.procs, prog)
+                fv = ex.submit(analysis.scan_video, video, tpl, interval, cancel, self.procs, prog, *gpu_plan)
                 audio = speech = None
                 if fa:
                     audio, ta = fa.result()
@@ -1065,17 +1173,14 @@ class StreamClipApp(_Base):
         self._sync_checks()
 
     def _sync_checks(self):
-        for idx, ref in self._card_refs.items():
-            if idx < len(self.clips):
-                ref["var"].set(self.clips[idx].selected)
-        self._update_count()
-        self._draw_wave()
+        self._selection_changed()
 
     def _update_count(self):
         n = sum(1 for c in self.clips if c.selected)
         self.lbl_count.configure(text=f"選択中: {n} / {len(self.clips)} 件")
 
     def _rebuild_clip_list(self):
+        self._export_dirty = True  # 書き出し画面の一覧も、次に開いた時に作り直す
         for w in self.clip_list.winfo_children():
             w.destroy()
         self._card_refs = {}
@@ -1139,6 +1244,7 @@ class StreamClipApp(_Base):
             self._update_card(idx)
 
     def _update_card(self, idx):
+        self._update_export_row(idx)  # 書き出し画面の同じクリップの行も更新（時刻・点数・字幕の有無）
         ref = self._card_refs.get(idx)
         if not ref or idx >= len(self.clips):
             return
@@ -1161,7 +1267,19 @@ class StreamClipApp(_Base):
 
     def _on_check(self, idx, val):
         self.clips[idx].selected = val
+        self._selection_changed()
+
+    def _selection_changed(self):
+        """選択状態（Clip.selected）が変わったら、Step 2 の一覧・書き出し画面の一覧・波形・件数をすべて同期する。"""
+        for idx, ref in self._card_refs.items():
+            if idx < len(self.clips):
+                ref["var"].set(self.clips[idx].selected)
+        for idx, ref in self._exp_refs.items():
+            if idx < len(self.clips):
+                ref["var"].set(self.clips[idx].selected)
+                self._update_export_row(idx)
         self._update_count()
+        self._update_export_summary()
         self._draw_wave()
 
     def _adjust(self, idx, ds, de):
@@ -1223,18 +1341,24 @@ class StreamClipApp(_Base):
         return max(0.0, min(self.video.duration, event.x / w * self.video.duration))
 
     def _on_wave_click(self, event):
-        """クリック: 該当区間にフォーカスし、その位置の静止画を表示する。"""
+        """クリック: 該当区間をハイライト（Step 2・書き出し一覧と連動）し、その位置の静止画を表示する。
+        Ctrl+クリック: その区間の選択（チェック）を切り替える。"""
         t = self._wave_time(event)
         if t is None or len(self.scores) == 0:
             return
-        for i, c in enumerate(self.clips):
-            if c.start <= t <= c.end:
-                self._set_focus(i)
-                self._draw_wave()
-                break
+        hit = next((i for i, c in enumerate(self.clips) if c.start <= t <= c.end), None)
+        note = ""
+        if hit is not None:
+            if event.state & 0x4:  # Ctrl
+                self.clips[hit].selected = not self.clips[hit].selected
+                self._selection_changed()
+                note = f" / #{hit + 1:02d} を{'選択' if self.clips[hit].selected else '解除'}"
+            self._set_focus(hit)
+            self._draw_wave()
+            self._scroll_export_to(hit)
         self.show_frame_at(t)
         if not self.is_running:
-            self.set_status(0.0, f"位置 {format_timestamp(t)}")
+            self.set_status(0.0, f"位置 {format_timestamp(t)}{note}")
 
     def _on_wave_double(self, event):
         """ダブルクリック: その位置の前後を再生する。"""
@@ -1409,17 +1533,88 @@ class StreamClipApp(_Base):
     # Step 3: 字幕
     # ======================================================
     def _gpu_text(self):
-        e = self.env
-        if not e.get("ai_checked"):
-            return f"GPU高速化 ({e['gpu_name']})"
-        tag = " + NVENC" if e["nvenc_available"] else ""
-        return f"GPU高速化 ({e['gpu_name']}{tag})" if e["cuda_available"] else f"GPU高速化 ({e['gpu_name']})"
+        return "GPU高速化（字幕生成・映像デコード・NVENC書き出し）"
+
+    # ---------- GPU の検出と選択 ----------
+    def _detect_gpus_bg(self):
+        self.post(self._set_gpus, gpu.detect_gpus())
+
+    def _set_gpus(self, gpus):
+        self.gpus = list(gpus)
+        self._gpu_checked = True
+        self._build_gpu_selector()
+
+    def _checked_gpu_indices(self):
+        return sorted(i for i, v in self._gpu_vars.items() if v.get())
+
+    def selected_gpu_indices(self):
+        """実際に使う GPU の番号。GPU 高速化がオフ・GPU なし・全部外した場合は空（= CPU）。"""
+        return self._checked_gpu_indices() if self.v_gpu.get() else []
+
+    def gpu_decode_plan(self):
+        """映像デコードの方針: (hw, GPU番号, CUDAを試すか)"""
+        if not self.v_gpu.get():
+            return "cpu", None, False
+        if self._gpu_checked and not self.gpus:
+            return "auto", None, False   # NVIDIA GPU なし: CUDA は試さない（内蔵GPUのデコードがあれば使う）
+        idxs = self._checked_gpu_indices()
+        if self.gpus and not idxs:
+            return "cpu", None, False    # GPU を全部外した
+        return "auto", (idxs[0] if idxs else None), True
+
+    def _build_gpu_selector(self):
+        for w in self.gpu_frame.winfo_children():
+            w.destroy()
+        self._gpu_vars = {}
+        if not self.gpus:
+            self.chk_gpu.configure(state="disabled")
+            self.v_gpu.set(False)
+            self.lbl_gpu_hint = ctk.CTkLabel(self.gpu_frame, text=gpu.describe([], [], False),
+                                             font=ctk.CTkFont(size=10), text_color="#ffb74d")
+            self.lbl_gpu_hint.pack(anchor="w")
+            return
+        self.chk_gpu.configure(state="normal")
+        selected, manual = gpu.resolve_selection(self.gpus, self._gpu_manual, self._gpu_saved)
+        self._gpu_manual = manual
+        row = ctk.CTkFrame(self.gpu_frame, fg_color="transparent")
+        row.pack(anchor="w", fill="x")
+        for g in self.gpus:
+            var = ctk.BooleanVar(value=g.index in selected)
+            ctk.CTkCheckBox(row, text=g.label, variable=var, width=60, checkbox_width=18, checkbox_height=18,
+                            font=ctk.CTkFont(size=11), command=self._on_gpu_toggle).pack(side="left", padx=(0, 10))
+            self._gpu_vars[g.index] = var
+        ctk.CTkButton(row, text="自動に戻す", width=70, height=22, fg_color="#3a3f47", font=ctk.CTkFont(size=10),
+                      command=self._reset_gpu_auto).pack(side="left")
+        self.lbl_gpu_hint = ctk.CTkLabel(self.gpu_frame, text="", font=ctk.CTkFont(size=10), text_color="#a5d6a7",
+                                         anchor="w", justify="left", wraplength=520)
+        self.lbl_gpu_hint.pack(anchor="w")
+        self._update_gpu_hint()
+
+    def _update_gpu_hint(self):
+        if not self.gpus or not hasattr(self, "lbl_gpu_hint"):
+            return
+        if not self.v_gpu.get():
+            self.lbl_gpu_hint.configure(text="GPU 高速化がオフのため、すべて CPU で処理します。", text_color="#ffb74d")
+            return
+        checked = self._checked_gpu_indices()
+        self.lbl_gpu_hint.configure(text=gpu.describe(self.gpus, checked, self._gpu_manual),
+                                    text_color="#a5d6a7" if checked else "#ffb74d")
+
+    def _on_gpu_toggle(self):
+        self._gpu_manual = True
+        self._gpu_saved = self._checked_gpu_indices()
+        self._update_gpu_hint()
+
+    def _reset_gpu_auto(self):
+        self._gpu_manual = False
+        self._gpu_saved = []
+        self._build_gpu_selector()
 
     def _sync_gpu_checkbox(self):
-        self.chk_gpu.configure(text=self._gpu_text(),
-                               state="normal" if self.env["cuda_available"] or self.env["nvenc_available"] else "disabled")
-        if not (self.env["cuda_available"] or self.env["nvenc_available"]):
-            self.v_gpu.set(False)
+        """AI/GPU 診断の後に呼ぶ。nvidia-smi では見つからないが CUDA デバイスが見えた場合は、その台数で一覧を作る。"""
+        n = int(self.env.get("cuda_device_count", 0))
+        if not self.gpus and n > 0:
+            self._set_gpus([gpu.GpuInfo(i, "CUDA デバイス") for i in range(n)])  # 性能が分からないので同じ扱い（違う場合はチェックで選ぶ）
 
     def _ensure_ai(self):
         """ワーカースレッドから呼ぶ。"""
@@ -1505,6 +1700,9 @@ class StreamClipApp(_Base):
         self._rebuild_telop(flush=False)
         for i in list(self._card_refs):
             self._update_card(i)
+        for i in list(self._exp_refs):
+            self._update_export_row(i)
+        self._update_export_summary()
 
     def shift_subs_selected(self):
         self._flush_subs()
@@ -1557,11 +1755,11 @@ class StreamClipApp(_Base):
         save_settings(self._collect_settings())
         self._begin(self.btn_transcribe, "⏳ 字幕生成中...")
         self.set_status(0.03, "AI環境を確認中...")
-        args = (sel, whisper_name(self.v_model.get()), self.v_gpu.get(), self.e_prompt.get().strip() or None,
+        args = (sel, whisper_name(self.v_model.get()), self.selected_gpu_indices(), self.e_prompt.get().strip() or None,
                 parse_dictionary(self.t_dict.get("1.0", "end")), self.v_vad_skip.get())
         threading.Thread(target=self._transcribe_worker, args=args, daemon=True).start()
 
-    def _transcribe_worker(self, sel, model_name, want_gpu, prompt, rules, skip_silence=False):
+    def _transcribe_worker(self, sel, model_name, gpu_indices, prompt, rules, skip_silence=False):
         t0 = time.perf_counter()
         cancel = self.cancel_event
         label = "4. AI字幕生成"
@@ -1571,10 +1769,15 @@ class StreamClipApp(_Base):
                 self.show_error(env["ai_error_title"], env["ai_error_detail"])
                 self.set_status(0.0, "AI環境エラーのため中止しました")
                 return
+            # CUDA が見えている番号だけを使う（なければ CPU）
+            cuda_n = int(env.get("cuda_device_count", 0)) if env.get("cuda_available") else 0
+            idxs = [i for i in (gpu_indices or []) if i < cuda_n]
+            where = "・".join(f"GPU{i}" for i in idxs) if idxs else "CPU"
             self.rec(label, text="計測中...")
-            self.set_status(0.08, f"AIモデル ({model_name}) 読込中...（初回はダウンロードあり）")
-            tr = Transcriber(model_name, want_gpu and env["cuda_available"])
-            label = f"4. AI字幕生成 ({tr.label})"
+            self.set_status(0.08, f"AIモデル ({model_name} / {where}) 読込中...（初回はダウンロードあり）")
+            workers, load_errors = load_transcribers(model_name, idxs)
+            used = "・".join(w.label for w in workers)
+            label = f"4. AI字幕生成 ({used} / {workers[0].compute_type})"
             self.post(self.exec_times.pop, "4. AI字幕生成", None)
             self.rec(label, text="計測中...")
             if cancel.is_set():
@@ -1585,40 +1788,27 @@ class StreamClipApp(_Base):
                 self.rec(label, text="中止")
                 self.set_status(0.0, "字幕生成を中止しました")
                 return
-            total = len(sel)
-            vad_ok, vad_err, skipped = skip_silence, None, 0
-            for n, (idx, c) in enumerate(sel, start=1):
-                if cancel.is_set():
-                    self.rec(label, text="中止")
-                    self.set_status(0.0, "字幕生成を中止しました")
-                    return
-                self.set_status(0.15 + 0.85 * (n - 1) / total, f"字幕生成中 ({n}/{total}) [#{idx + 1:02d}]")
-                audio, rate = analysis.read_wav_range(wav, c.start, c.end)
-                if len(audio) < rate * 0.4:
-                    c.subs = []
-                    continue
-                if vad_ok:
-                    try:
-                        if vad.speech_seconds(audio) < VAD_SKIP_MIN_SPEECH_SEC:
-                            c.subs = []
-                            skipped += 1
-                            continue
-                    except vad.VadUnavailable as e:  # 以降は VAD なしで全クリップを文字起こしする
-                        vad_ok, vad_err = False, str(e)
-                items = tr.transcribe(audio, prompt, cancel, rules)
-                if cancel.is_set():
-                    break
-                c.subs = to_subs(c.start, items)
+
+            def progress(done, total, who, idx):
+                self.set_status(0.15 + 0.85 * done / total, f"字幕生成中 ({done}/{total}) [{who}: #{idx + 1:02d}]")
+
+            result = run_clips(sel, workers, wav, prompt, rules, skip_silence, cancel, progress)
             if cancel.is_set():
                 self.rec(label, text="中止")
                 self.set_status(0.0, "字幕生成を中止しました")
                 return
             el = time.perf_counter() - t0
             self.rec(label, seconds=el)
-            note = f" / 発話なしでスキップ {skipped} 件" if skipped else ""
+            note = f" / 発話なしでスキップ {result.skipped} 件" if result.skipped else ""
+            if len(result.per_worker) > 1:
+                note += " / " + "・".join(f"{k}: {v}件" for k, v in sorted(result.per_worker.items()))
             self.set_status(1.0, f"字幕生成完了！（{format_duration_hms(el)}{note}）")
-            if vad_err:
-                self.show_error("発話検出(VAD)を使えなかったため、全クリップを文字起こししました", vad_err)
+            gpu_problems = load_errors + result.errors
+            if gpu_problems:  # 黙って CPU にならないよう、理由を必ず表示する
+                self.show_error("GPU で字幕生成できなかった部分があります（CPU または他の GPU で続行しました）",
+                                "\n".join(gpu_problems[:4]) + "\n対処: 「再診断」を押して CUDA ライブラリの状態を確認してください。")
+            elif result.vad_error:
+                self.show_error("発話検出(VAD)を使えなかったため、全クリップを文字起こししました", result.vad_error)
             else:
                 self.clear_error()
             self.post(self._after_subs_changed)
@@ -1633,6 +1823,139 @@ class StreamClipApp(_Base):
     # ======================================================
     # Step 4: 書き出し
     # ======================================================
+    # ======================================================
+    # 書き出し画面: クリップ一覧（チェック・字幕モード・タイムライン連動）
+    # ======================================================
+    def _resolved_mode(self, clip):
+        """クリップの字幕モード。未指定なら「字幕があれば字幕あり（設定がオンの時）、なければ字幕なし」。"""
+        if clip.export_mode in EXPORT_MODES:
+            return clip.export_mode
+        return "sub" if (self.v_burn.get() and export.clip_has_subs(clip)) else "nosub"
+
+    def _ensure_export_list(self):
+        if self._export_dirty or not self._exp_refs:
+            self._build_export_list()
+        else:
+            self._update_export_summary()
+
+    def _build_export_list(self):
+        for w in self.exp_scroll.winfo_children():
+            w.destroy()
+        self._exp_refs = {}
+        self._export_dirty = False
+        if not self.clips:
+            ctk.CTkLabel(self.exp_scroll, text="区間がありません。「1 動画読込・設定」で解析するか、解析結果を読み込んでください。",
+                         text_color="#9aa5b4", wraplength=480).grid(row=0, column=0, pady=30)
+            self._update_export_summary()
+            return
+        only = self.v_exp_only_sel.get()
+        row_i = 0
+        for idx, c in enumerate(self.clips):
+            if only and not c.selected:
+                continue
+            row = ctk.CTkFrame(self.exp_scroll, corner_radius=8)
+            row.grid(row=row_i, column=0, padx=2, pady=2, sticky="ew")
+            row.grid_columnconfigure(1, weight=1)
+            var = ctk.BooleanVar(value=c.selected)
+            ctk.CTkCheckBox(row, text="", width=22, variable=var, checkbox_width=20, checkbox_height=20,
+                            command=lambda i=idx, v=var: self._on_export_check(i, v.get())).grid(
+                row=0, column=0, padx=(8, 2), pady=5)
+            info = ctk.CTkLabel(row, text="", anchor="w", font=ctk.CTkFont(size=11))
+            info.grid(row=0, column=1, padx=2, sticky="ew")
+            status = ctk.CTkLabel(row, text="", width=82, anchor="e", font=ctk.CTkFont(size=11))
+            status.grid(row=0, column=2, padx=2)
+            mode_var = ctk.StringVar(value=SUB_MODES[0][1])
+            menu = ctk.CTkOptionMenu(row, variable=mode_var, values=[t for _, t in SUB_MODES], width=104, height=24,
+                                     font=ctk.CTkFont(size=11),
+                                     command=lambda label, i=idx: self._on_export_mode(i, label))
+            menu.grid(row=0, column=3, padx=(2, 8))
+            for w in (row, info, status):
+                w.bind("<Button-1>", lambda e, i=idx: self._focus_from_export(i))
+            self._exp_refs[idx] = {"row": row, "var": var, "info": info, "status": status, "mode_var": mode_var}
+            self._update_export_row(idx)
+            row_i += 1
+        self._update_export_summary()
+
+    def _update_export_row(self, idx):
+        ref = self._exp_refs.get(idx)
+        if not ref or idx >= len(self.clips):
+            return
+        c = self.clips[idx]
+        n_subs = len(export.clip_subs_relative(c))
+        ref["info"].configure(text=f"#{idx + 1:02d}  {format_timestamp(c.start)[:8]}  {int(round(c.duration))}秒  {c.points:.0f}点")
+        ref["status"].configure(text=f"💬 字幕{n_subs}件" if n_subs else "字幕未生成",
+                                text_color="#a5d6a7" if n_subs else "#ffb74d")
+        ref["mode_var"].set(key_to_label(SUB_MODES, self._resolved_mode(c)))
+        focused = idx == self.focus_idx
+        ref["row"].configure(fg_color="#23352a" if c.selected else "#1f2329",
+                             border_width=2 if focused else 0, border_color="#4fc3f7")
+
+    def _refresh_export_rows(self):
+        for i in list(self._exp_refs):
+            self._update_export_row(i)
+        self._update_export_summary()
+
+    def _update_export_summary(self):
+        if not hasattr(self, "lbl_exp_count"):
+            return
+        sel = self._selected()
+        if not self.clips:
+            text = "区間がありません"
+        else:
+            jobs = export.build_jobs("x", sel, layout_key(self.v_layout.get()), self._resolved_mode)
+            n_sub = sum(1 for j in jobs if j.include_subtitle)
+            text = (f"選択中: {len(sel)} / {len(self.clips)} 件　→　書き出し {len(jobs)} 本"
+                    f"（字幕あり {n_sub} / 字幕なし {len(jobs) - n_sub}）")
+            if not sel:
+                text = f"選択中: 0 / {len(self.clips)} 件　→　チェックを入れたクリップが書き出されます"
+        self.lbl_exp_count.configure(text=text)
+        self.lbl_exp_plan.configure(text="書き出し予定:  " + text)
+
+    def _on_export_check(self, idx, val):
+        self.clips[idx].selected = val
+        self._selection_changed()
+
+    def _on_export_mode(self, idx, label):
+        key = label_to_key(SUB_MODES, label, "nosub")
+        self.clips[idx].export_mode = key
+        self._update_export_row(idx)
+        self._update_export_summary()
+
+    def _apply_bulk_mode(self):
+        key = label_to_key(SUB_MODES, self.v_bulk_mode.get(), "sub")
+        n = 0
+        for c in self.clips:
+            if c.selected:
+                c.export_mode = key
+                n += 1
+        self._refresh_export_rows()
+        self.set_status(0.0, f"選択中の {n} 件を「{key_to_label(SUB_MODES, key)}」にしました")
+
+    def _select_only_focused(self):
+        if not self.clips:
+            return
+        for i, c in enumerate(self.clips):
+            c.selected = (i == self.focus_idx)
+        self._selection_changed()
+
+    def _focus_from_export(self, idx):
+        """一覧の行クリック: タイムラインにハイライトし、そのクリップ先頭付近の静止画を表示する。"""
+        self._set_focus(idx)
+        self._draw_wave()
+        if idx < len(self.clips):
+            self.show_frame_at(self.clips[idx].start + 1.0)
+
+    def _scroll_export_to(self, idx):
+        """タイムラインで選んだクリップの行が見えるように、一覧をスクロールする。"""
+        keys = sorted(self._exp_refs)
+        if idx not in keys:
+            return
+        try:
+            frac = keys.index(idx) / max(1, len(keys))
+            self.exp_scroll._parent_canvas.yview_moveto(max(0.0, frac - 0.08))
+        except Exception:
+            pass
+
     def _selected(self):
         return [(i, c) for i, c in enumerate(self.clips) if c.selected]
 
@@ -1640,51 +1963,81 @@ class StreamClipApp(_Base):
         if self.is_running:
             return
         self._flush_subs()
+        if not self.video or not self.clips:
+            self.show_error("書き出す区間がありません", "「1 動画読込・設定」で解析するか、解析結果を読み込んでください。")
+            return
         sel = self._selected()
-        if not self.video or not sel:
-            self.show_error("書き出し対象がありません", "「2 ロード画面区間・点数」で書き出すクリップを選択してください。")
+        if not sel:
+            self.show_error("書き出し対象が0件です", "「① 対象クリップ」で、書き出すクリップにチェックを入れてください。")
+            self.exp_tabs.set(self.TAB_CLIPS)
             return
         if not self.env["ffmpeg"]:
-            self.show_error("FFmpeg 未導入エラー", "書き出しには FFmpeg が必要です。")
+            self.show_error("FFmpeg 未導入エラー", "書き出しには FFmpeg が必要です。「再診断」で再確認できます。")
             return
+        layout = layout_key(self.v_layout.get())
+        base = os.path.splitext(os.path.basename(self.video.path))[0]
+        jobs = export.build_jobs(base, sel, layout, self._resolved_mode)
         out_dir = filedialog.askdirectory(title="切り抜き動画の保存先フォルダを選択")
         if not out_dir:
             return
+        if self.v_confirm.get():
+            msg = export.plan_text(jobs, out_dir) + "\n\nこの内容で書き出しますか？"
+            if not messagebox.askyesno("書き出し内容の確認", msg):
+                return
         self.clear_error()
         save_settings(self._collect_settings())
         self._begin(self.btn_export, "⏳ 書き出し中...")
         self.set_status(0.02, "書き出しを準備中...")
-        args = (out_dir, sel, layout_key(self.v_layout.get()), self.v_burn.get(), self.v_precise.get(),
-                self.v_gpu.get(), self.v_open.get())
+        args = (out_dir, jobs, self.v_precise.get(), self.selected_gpu_indices(), self.v_open.get())
         threading.Thread(target=self._export_worker, args=args, daemon=True).start()
 
-    def _export_worker(self, out_dir, sel, layout, burn, precise, use_gpu, open_after):
+    def _export_worker(self, out_dir, jobs, precise, gpu_indices, open_after):
         t0 = time.perf_counter()
         label = "5. 動画書き出し"
         try:
-            vertical = layout != "landscape"
-            has_subs = burn and any(c.subs for _, c in sel)
-            reencode = vertical or has_subs or precise
-            nvenc = False
-            if reencode:
-                nvenc = use_gpu and self._ensure_ai()["nvenc_available"]
+            reencode = precise or any(j.layout != "landscape" or j.include_subtitle for j in jobs)
+            nvenc = bool(reencode and gpu_indices and self._ensure_ai()["nvenc_available"])
+            where = "・".join(f"GPU{i}" for i in (gpu_indices or []))
             label = ("5. 動画書き出し (高速コピー)" if not reencode else
-                     "5. 動画書き出し (GPU: h264_nvenc)" if nvenc else "5. 動画書き出し (CPU: libx264)")
+                     f"5. 動画書き出し ({where}: h264_nvenc)" if nvenc else "5. 動画書き出し (CPU: libx264)")
             self.rec(label, text="計測中...")
-            base = os.path.splitext(os.path.basename(self.video.path))[0]
-            n = export.export_videos(self.video, sel, out_dir, base, layout, burn, precise, nvenc,
-                                     self.cancel_event, self.procs, self.set_status)
-            if n < 0 or self.cancel_event.is_set():
-                self.rec(label, text="中止")
-                self.set_status(0.0, "書き出しを中止しました（書きかけのファイルは削除済み）")
-                return
+            rep = export.export_jobs(self.video, jobs, out_dir, precise, nvenc,
+                                     self.cancel_event, self.procs, self.set_status,
+                                     gpu_indices=list(gpu_indices) if nvenc else None)
             el = time.perf_counter() - t0
+            ok_list, ng_list = rep.succeeded, rep.failed
+            if rep.cancelled or self.cancel_event.is_set():
+                self.rec(label, text="中止")
+                self.set_status(0.0, f"書き出しを中止しました（完了済み {len(ok_list)} 本 / 書きかけのファイルは削除済み）")
+                return
             self.rec(label, seconds=el)
-            self.set_status(1.0, f"書き出し完了！（{format_duration_hms(el)} / {n} 本）")
-            self.clear_error()
-            if open_after:
+            if ng_list:
+                lines = [f"・{r.job.label}（{r.job.out_name}）: {r.error}" for r in ng_list[:8]]
+                if len(ng_list) > 8:
+                    lines.append(f"　…ほか {len(ng_list) - 8} 本")
+                self.set_status(1.0, f"書き出し完了（成功 {len(ok_list)} 本 / 失敗 {len(ng_list)} 本）")
+                self.show_error(f"{len(ng_list)} 本の書き出しに失敗しました（成功 {len(ok_list)} 本）",
+                                "\n".join(lines) + (f"\n詳細ログ: {rep.log_path}" if rep.log_path else ""))
+            else:
+                self.set_status(1.0, f"書き出し完了！（{format_duration_hms(el)} / {len(ok_list)} 本）")
+                self.clear_error()
+            names = [os.path.basename(r.path) for r in ok_list]
+            msg = [f"成功 {len(ok_list)} 本" + (f" / 失敗 {len(ng_list)} 本" if ng_list else ""),
+                   f"所要時間: {format_duration_hms(el)}", f"保存先: {out_dir}", "", "出力ファイル:"]
+            msg += [f"・{n}" for n in names[:15]] + ([f"　…ほか {len(names) - 15} 本"] if len(names) > 15 else [])
+            warns = [f"・{r.job.out_name}: {r.warning}" for r in ok_list if r.warning]
+            if warns:
+                msg += ["", "【注意】"] + warns[:5]
+            if any(r.fallback for r in rep.results):
+                msg += ["", "※ GPU(NVENC) が使えないクリップは CPU で書き出しました。"]
+            if ng_list:
+                msg += ["", "【失敗】"] + [f"・{r.job.label}: {r.error}" for r in ng_list[:8]]
+            if rep.log_path:
+                msg += ["", f"ログ: {rep.log_path}"]
+            if open_after and ok_list:
                 self.post(open_folder, out_dir)
-            self.post(messagebox.showinfo, "書き出し完了", f"{n} 本の動画を保存しました。\n所要時間: {format_duration_hms(el)}")
+            self.post(messagebox.showwarning if ng_list else messagebox.showinfo,
+                      "書き出し結果" if ng_list else "書き出し完了", "\n".join(msg))
         except Exception as e:
             if not self.cancel_event.is_set():
                 self.rec(label, text="エラー中断")
@@ -1728,17 +2081,35 @@ class StreamClipApp(_Base):
                                             defaultextension=".xml", filetypes=[("XML", "*.xml")])
         if not path:
             return
+        opts = export.XmlOptions(
+            profile=label_to_key(XML_PROFILES, self.v_xml_profile.get(), "premiere"),
+            pathurl_style=label_to_key(XML_PATHURL_STYLES, self.v_xml_pathurl.get(), "premiere"),
+            include_audio=self.v_xml_audio.get(), subtitle_markers=self.v_xml_sub.get(),
+            # 字幕モードが「字幕なし」のクリップには、マーカー・.srt に字幕を入れない
+            subtitle_clip_ids={i for i, c in sel if self._resolved_mode(c) in ("sub", "both")})
         try:
-            warnings = export.export_fcpxml(path, self.video, sel, f"{base}_clips",
-                                            subtitle_markers=self.v_xml_sub.get())
+            warnings = export.export_fcpxml(path, self.video, sel, f"{base}_clips", options=opts)
+            srt_line = ""
+            if self.v_xml_srt.get():
+                srt_path = os.path.splitext(path)[0] + ".srt"
+                n = export.export_sequence_srt(srt_path, self.video, sel, opts)
+                if n:
+                    srt_line = f"\n字幕: {os.path.basename(srt_path)}（{n}件・シーケンス先頭を0秒とした時刻）"
+                else:
+                    remove_quietly(srt_path)
+                    srt_line = "\n字幕: 字幕を反映するクリップがないため .srt は作っていません"
+            problems = export.validate_fcpxml(path)
             self.clear_error()
             self.set_status(1.0, f"シーケンスXML出力完了（{len(sel)}件）")
             if self.v_open.get():
                 open_folder(os.path.dirname(path))
-            msg = ("Premiere Pro の「ファイル ＞ 読み込み」でこのXMLを選択してください。\n"
-                   f"元動画のパスが変わるとメディアがオフラインになります。\n{path}")
+            msg = f"保存しました:\n{path}{srt_line}\n\n構造チェック: "
+            msg += "問題なし" if not problems else "\n" + "\n".join("・" + x for x in problems)
             if warnings:
-                msg += "\n\n【注意】\n" + "\n".join(warnings)
+                msg += "\n\n【注意】\n" + "\n".join("・" + w for w in warnings)
+            msg += "\n\n" + export.PREMIERE_GUIDE
+            if problems:
+                self.show_error("XML の構造チェックで注意があります", "\n".join(problems[:6]))
             messagebox.showinfo("XML出力完了", msg)
         except Exception as e:
             self.show_error("XML出力エラー", str(e))

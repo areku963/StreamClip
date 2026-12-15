@@ -2,6 +2,9 @@
 import math
 import re
 from dataclasses import dataclass, field
+from typing import Optional
+
+EXPORT_MODES = ("sub", "nosub", "both")
 
 
 def _num(v, name: str) -> float:
@@ -68,6 +71,8 @@ class Clip:
     avg: float = 0.0
     selected: bool = True
     subs: list = field(default_factory=list)
+    # 書き出し時の字幕モード: "sub"=字幕あり / "nosub"=字幕なし / "both"=両方(2本) / None=未指定(字幕があれば字幕あり)
+    export_mode: Optional[str] = None
 
     @property
     def duration(self) -> float:
@@ -104,7 +109,8 @@ class Clip:
         return {"start": float(self.start), "end": float(self.end),
                 "start_tpl": int(self.start_tpl), "end_tpl": int(self.end_tpl),
                 "points": float(self.points), "peak": float(self.peak), "avg": float(self.avg),
-                "selected": bool(self.selected), "subs": [s.to_dict() for s in self.subs]}
+                "selected": bool(self.selected), "subs": [s.to_dict() for s in self.subs],
+                "export_mode": self.export_mode}
 
     @classmethod
     def from_dict(cls, d: dict) -> "Clip":
@@ -116,7 +122,10 @@ class Clip:
         subs = d.get("subs", [])
         if not isinstance(subs, list):
             raise ValueError("字幕リストが不正です")
-        return cls(start=start, end=end,
+        mode = d.get("export_mode")
+        if mode is not None and mode not in EXPORT_MODES:
+            mode = None  # 不明な値は未指定として扱う（古い/壊れたデータで止めない）
+        return cls(start=start, end=end, export_mode=mode,
                    start_tpl=int(_num(d.get("start_tpl", 0), "start_tpl")),
                    end_tpl=int(_num(d.get("end_tpl", 0), "end_tpl")),
                    points=_num(d.get("points", 0), "points"), peak=_num(d.get("peak", 0), "peak"),

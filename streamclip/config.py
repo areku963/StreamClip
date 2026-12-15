@@ -3,7 +3,7 @@ import json
 import os
 import sys
 
-CURRENT_VERSION = "v2.0.1"
+CURRENT_VERSION = "v2.0.2"
 GITHUB_REPO = "areku963/StreamClip"
 APP_TITLE = f"StreamClip {CURRENT_VERSION}"
 
@@ -89,6 +89,37 @@ WHISPER_MODELS = [
 ]
 
 
+# クリップごとの字幕モード（書き出し画面のドロップダウン）
+SUB_MODES = [
+    ("sub", "字幕あり"),
+    ("nosub", "字幕なし"),
+    ("both", "両方（2本）"),
+]
+# Premiere Pro 用 XML の書式
+XML_PROFILES = [
+    ("premiere", "Premiere形式（標準）"),
+    ("simple", "簡易（読み込めない時に試す）"),
+]
+XML_PATHURL_STYLES = [
+    ("premiere", "file://localhost/C%3a/…（Premiere形式）"),
+    ("rfc8089", "file:///C:/…（標準形式）"),
+]
+
+
+def label_to_key(table, label, default):
+    for key, text in table:
+        if text == label:
+            return key
+    return default
+
+
+def key_to_label(table, key, default_index=0):
+    for k, text in table:
+        if k == key:
+            return text
+    return table[default_index][1]
+
+
 def layout_key(label: str) -> str:
     for key, text in LAYOUTS:
         if text == label:
@@ -161,6 +192,9 @@ def save_settings(data: dict) -> None:
 
 def setup_dll_paths() -> None:
     """同梱/pip導入された CUDA DLL (cuBLAS, cuDNN) を検索パスに追加する。"""
+    # CUDA の GPU 番号を nvidia-smi と同じ（PCI バス順）にそろえる。性能の違う GPU を番号で選ぶ時に取り違えない。
+    # CUDA を初期化する前に設定する必要がある。FFmpeg など子プロセスにも引き継がれる。
+    os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
     if sys.platform != "win32":
         return
     roots = []

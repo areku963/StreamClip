@@ -139,14 +139,24 @@ class ScanResult:
     frames: int
 
 
-def _open_pipe(video_path, interval, cancel, procs, cpu_only):
+def decode_candidates(cpu_only: bool = False, gpu_index=None, allow_cuda: bool = True) -> list:
+    """デコード方式の候補（試す順）。cpu_only なら CPU のみ。gpu_index を渡すと、その番号の GPU で CUDA デコードする。
+    allow_cuda=False（NVIDIA GPU なし）なら CUDA は試さない。"""
+    if cpu_only:
+        return [("CPU", [])]
+    cands = []
+    if allow_cuda:
+        if gpu_index is None:
+            cands.append(("GPU: CUDA", ["-hwaccel", "cuda"]))
+        else:
+            cands.append((f"GPU{gpu_index}: CUDA", ["-hwaccel", "cuda", "-hwaccel_device", str(int(gpu_index))]))
+    cands += [("GPU: D3D11VA", ["-hwaccel", "d3d11va"]), ("GPU: Auto", ["-hwaccel", "auto"]), ("CPU", [])]
+    return cands
+
+
+def _open_pipe(video_path, interval, cancel, procs, cpu_only, gpu_index=None, allow_cuda=True):
     """デコード方式を GPU(CUDA→D3D11VA→Auto)→CPU の順に試し、最初のフレームが読めたものを使う。"""
-    cands = [("CPU", [])] if cpu_only else [
-        ("GPU: CUDA", ["-hwaccel", "cuda"]),
-        ("GPU: D3D11VA", ["-hwaccel", "d3d11va"]),
-        ("GPU: Auto", ["-hwaccel", "auto"]),
-        ("CPU", []),
-    ]
+    cands = decode_candidates(cpu_only, gpu_index, allow_cuda)
     last_err = ""
     for label, hw in cands:
         if cancel.is_set():
@@ -175,12 +185,13 @@ def _open_pipe(video_path, interval, cancel, procs, cpu_only):
     raise RuntimeError(f"FFmpeg による動画デコードの起動に失敗しました。\n{last_err}")
 
 
-def _scan_pass(video, tpls, interval, cancel, procs, progress, cpu_only, nsec, expected):
+def _scan_pass(video, tpls, interval, cancel, procs, progress, cpu_only, nsec, expected,
+               gpu_index=None, allow_cuda=True):
     """1回分のデコード＆マッチング。戻り値: (times, match, diff, mode, best, best_t, frames)"""
     times, match = [], []
     diff = np.zeros(nsec, dtype=np.float32)
     best, best_t = 0.0, 0.0
-    proc, buf, mode, err = _open_pipe(video.path, interval, cancel, procs, cpu_only)
+    proc, buf, mode, err = _open_pipe(video.path, interval, cancel, procs, cpu_only, gpu_index, allow_cuda)
     if proc is None:
         return times, match, diff, mode, best, best_t, 0
     prev, idx, last_ui = None, 0, 0.0
@@ -222,14 +233,16 @@ def _scan_pass(video, tpls, interval, cancel, procs, progress, cpu_only, nsec, e
     return times, match, diff, mode, best, best_t, idx
 
 
-def scan_video(video: VideoInfo, tpl_path: str, interval: float, cancel, procs, progress) -> ScanResult:
+def scan_video(video: VideoInfo, tpl_path: str, interval: float, cancel, procs, progress,
+               hw: str = "auto", gpu_index=None, allow_cuda: bool = True) -> ScanResult:
+    """hw="cpu" なら GPU を使わない。gpu_index で CUDA デコードに使う GPU を指定できる。"""
     tpls, desc = prepare_templates(_read_template(tpl_path), video.width, video.height)
     nsec = max(1, int(np.ceil(video.duration)) + 1)
     expected = max(1, int(np.ceil(video.duration / interval)))
 
-    for cpu_only in (False, True):
+    for cpu_only in ((True,) if hw == "cpu" else (False, True)):
         times, match, diff, mode, best, best_t, frames = _scan_pass(
-            video, tpls, interval, cancel, procs, progress, cpu_only, nsec, expected)
+            video, tpls, interval, cancel, procs, progress, cpu_only, nsec, expected, gpu_index, allow_cuda)
         if mode == "中止":
             return ScanResult(np.zeros(0), np.zeros(0), diff, mode, 0.0, 0.0, desc, 0)
         # GPUデコードが途中で止まった場合は CPU で最初からやり直す

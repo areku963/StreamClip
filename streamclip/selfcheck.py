@@ -101,6 +101,25 @@ def run() -> int:
         return f"ctranslate2 {ctranslate2.__version__} / CUDA デバイス {n} 台" + ("" if n else "（CPU で動作）")
     check("ctranslate2 / CUDA", _cuda, warn_only=True)
 
+    # --- GPU 一覧と、各 GPU が対応する Whisper の計算精度（float16 非対応の古い GPU は int8 等で動かす） ---
+    try:
+        from . import gpu
+        gpus = gpu.detect_gpus()
+        if not gpus:
+            add("情報", "NVIDIA GPU", "見つかりません（CPU で動作します）")
+        for g in gpus:
+            try:
+                import ctranslate2
+                types_ = ", ".join(sorted(ctranslate2.get_supported_compute_types("cuda", g.index)))
+                detail = f"対応する計算精度: {types_}" + ("" if "float16" in types_ else "（float16 は非対応: 自動で別の精度を使います）")
+            except Exception as e:
+                detail = f"計算精度を照会できません（{type(e).__name__}）"
+            add("情報", g.label, detail)
+        if gpus:
+            add("情報", "GPU の自動選択", gpu.describe(gpus, gpu.choose_gpus(gpus), False))
+    except Exception as e:
+        add("警告", "GPU 一覧", f"{type(e).__name__}: {e}")
+
     dirs = []
     for root in (os.path.join(C.get_app_dir(), "nvidia"), os.path.join(getattr(sys, "_MEIPASS", ""), "nvidia")):
         if root and os.path.isdir(root):

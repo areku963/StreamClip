@@ -13,6 +13,7 @@ def diagnose_basic() -> dict:
         "nvenc_available": False,
         "whisper_available": False,
         "cuda_available": False,
+        "cuda_device_count": 0,
         "gpu_name": "GPU自動検出",
         "ai_error_type": None,
         "ai_error_title": "",
@@ -72,12 +73,13 @@ def diagnose_ai(base: dict) -> dict:
     refresh_tools()
     ff = ffmpeg_path()
     st.update(ffmpeg=ff is not None, ai_checked=True, nvenc_available=False,
-              whisper_available=False, cuda_available=False, gpu_name="なし (CPUモード)",
+              whisper_available=False, cuda_available=False, cuda_device_count=0, gpu_name="なし (CPUモード)",
               ai_error_type=None, ai_error_title="", ai_error_detail="")
 
     try:
         import ctranslate2
-        if ctranslate2.get_cuda_device_count() > 0:
+        st["cuda_device_count"] = int(ctranslate2.get_cuda_device_count())
+        if st["cuda_device_count"] > 0:
             st["cuda_available"] = True
             st["gpu_name"] = _detect_gpu_name() or "NVIDIA GPU (CUDA)"
     except Exception:
